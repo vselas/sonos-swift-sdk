@@ -59,6 +59,10 @@ play from the first track, without shuffle or repeat. A playlist with thousands
 of tracks takes the players longer to queue than the cloud waits (`504`); the
 store then waits for the new queue instead of loading it again.
 
+`Favorite.resource` tells what a favorite plays: its `type` and `id` (service,
+object and account), each missing when the answer has none. The demo household
+reports the same `objectId` as the container of the playback metadata.
+
 For a playlist that holds whole albums one after another, like a label's
 playlist with every episode of an audio drama series
 (`SonosGroupModel.playsAlbumsInSequence`), the store moves album by album:

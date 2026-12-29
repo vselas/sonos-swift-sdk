@@ -156,6 +156,11 @@ public class SonosManager: ObservableObject {
         self.httpClient = SonosRoutingHTTPClient(cloud: cloud, router: router, routesContentLocally: routesContentLocally)
         self.tokenManager = tokenManager
     }
+
+    /// Discards cached local speaker announcements so the next lookup browses again.
+    public func resetDiscovery() {
+        ((httpClient as? SonosRoutingHTTPClient)?.cloud as? SonosLocalHTTPClient)?.resetDiscovery()
+    }
 }
 
 // MARK: - TokenManager helper for setting callback

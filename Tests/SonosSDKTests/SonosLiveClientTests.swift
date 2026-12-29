@@ -68,6 +68,23 @@ final class SonosLocalConnectionTests: XCTestCase {
         XCTAssert((6.4...9.6).contains(fourth))
         XCTAssert((48...72).contains(late))
     }
+
+    func testUpdateURLWhileConnectingAbortsOldAttemptAndConnectsToNewURL() async {
+        let factory = FakeTransportFactory(hangingHosts: ["10.0.0.1"])
+        var config = fastConfiguration()
+        config.connectTimeout = 30
+        let connection = SonosLocalConnection(playerId: "P", url: url, apiKey: "k", factory: factory, configuration: config)
+        await connection.start()
+        await eventually { await connection.state == .connecting }
+
+        let newURL = URL(string: "wss://10.0.0.11:1443/websocket/api")!
+        await connection.update(url: newURL)
+
+        await eventually(timeout: 1) { await connection.state.isConnected }
+        XCTAssertEqual(factory.latest(host: "10.0.0.1")?.isClosed, true)
+        XCTAssertNotNil(factory.latest(host: "10.0.0.11"))
+        await connection.stop(finish: true)
+    }
 }
 
 final class SonosLiveClientTests: XCTestCase {
@@ -200,6 +217,37 @@ final class SonosLiveClientTests: XCTestCase {
 
         await client.resume()
         await eventually { await client.isLive(playerId: "RINCON_A") }
+        await client.stop()
+    }
+
+    func testUpdateTopologyReconnectsSocketsToNewURLs() async {
+        let movedGroupsJSON = #"{"groups":[{"id":"RINCON_A:1","name":"Kitchen + 1","coordinatorId":"RINCON_A","playerIds":["RINCON_A","RINCON_B"]},{"id":"RINCON_C:5","name":"Office","coordinatorId":"RINCON_C","playerIds":["RINCON_C"]}],"players":[\#(FakePlayer.playerJSON("RINCON_A","Kitchen","10.0.0.11")),\#(FakePlayer.playerJSON("RINCON_B","Dining","10.0.0.12")),\#(FakePlayer.playerJSON("RINCON_C","Office","10.0.0.13"))]}"#
+        let factory = FakeTransportFactory(failingHosts: ["10.0.0.1", "10.0.0.2", "10.0.0.3"]) { header, text in
+            if header["command"] as? String == "getGroups", let cmdId = header["cmdId"] as? String {
+                return [#"[{"namespace":"groups:1","response":"getGroups","cmdId":"\#(cmdId)","success":true,"householdId":"Sonos_HH"},\#(movedGroupsJSON)]"#]
+            }
+            return FakePlayer.respond(header: header, text: text)
+        }
+        let (client, _) = makeClient(factory: factory)
+        await client.start(groups: FakePlayer.groups, players: FakePlayer.players)
+        await eventually { factory.transports.count >= 3 }
+        let initiallyLive = await client.isLive(playerId: "RINCON_A")
+        XCTAssertFalse(initiallyLive)
+
+        let movedPlayers = [
+            Player(id: "RINCON_A", name: "Kitchen", websocketUrl: "wss://10.0.0.11:1443/websocket/api"),
+            Player(id: "RINCON_B", name: "Dining", websocketUrl: "wss://10.0.0.12:1443/websocket/api"),
+            Player(id: "RINCON_C", name: "Office", websocketUrl: "wss://10.0.0.13:1443/websocket/api")
+        ]
+        await client.updateTopology(groups: FakePlayer.groups, players: movedPlayers)
+
+        await eventually {
+            let a = await client.isLive(playerId: "RINCON_A")
+            let b = await client.isLive(playerId: "RINCON_B")
+            let c = await client.isLive(playerId: "RINCON_C")
+            return a && b && c
+        }
+        XCTAssertEqual(factory.trustedPlayers, ["10.0.0.11": "RINCON_A", "10.0.0.12": "RINCON_B", "10.0.0.13": "RINCON_C"])
         await client.stop()
     }
 }

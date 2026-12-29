@@ -54,6 +54,10 @@ final class SonosLocalHTTPClient: HTTPClientProtocol, @unchecked Sendable {
         session.invalidateAndCancel()
     }
 
+    func resetDiscovery() {
+        discovery.reset()
+    }
+
     // MARK: HTTPClientProtocol
 
     func request<T: Decodable>(_ endpoint: SonosAPIEndpoint) async throws -> T {
@@ -73,7 +77,17 @@ final class SonosLocalHTTPClient: HTTPClientProtocol, @unchecked Sendable {
         let players = await discovery.players(waitingUpTo: discoveryTimeout)
         trust(players)
         if case .getHouseholds = endpoint {
-            return try await households(among: players)
+            do {
+                return try await households(among: players)
+            } catch SonosError.networkError(let error) {
+                discovery.reset()
+                let refreshed = await discovery.players(waitingUpTo: discoveryTimeout)
+                trust(refreshed)
+                guard !refreshed.isEmpty, refreshed != players else {
+                    throw SonosError.networkError(error)
+                }
+                return try await households(among: refreshed)
+            }
         }
         guard let target = endpoint.localTarget else {
             throw SonosLocalError.noRoute(String(describing: endpoint))
@@ -82,6 +96,25 @@ final class SonosLocalHTTPClient: HTTPClientProtocol, @unchecked Sendable {
         guard !candidates.isEmpty else {
             throw SonosLocalError.noRoute(target.id)
         }
+        do {
+            return try await sendToFirstReachable(endpoint, candidates: candidates, target: target)
+        } catch SonosError.networkError(let error) {
+            discovery.reset()
+            let refreshed = await discovery.players(waitingUpTo: discoveryTimeout)
+            trust(refreshed)
+            let refreshedCandidates = Self.players(for: target, among: refreshed)
+            guard !refreshedCandidates.isEmpty, refreshedCandidates != candidates else {
+                throw SonosError.networkError(error)
+            }
+            return try await sendToFirstReachable(endpoint, candidates: refreshedCandidates, target: target)
+        }
+    }
+
+    private func sendToFirstReachable(
+        _ endpoint: SonosAPIEndpoint,
+        candidates: [SonosDiscoveredPlayer],
+        target: SonosLocalTarget
+    ) async throws -> Data {
         // Any player of a household can answer; a group or player call has exactly one.
         var lastError: Error?
         for player in candidates.prefix(3) {

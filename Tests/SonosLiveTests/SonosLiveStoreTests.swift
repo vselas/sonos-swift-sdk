@@ -5,6 +5,7 @@
 //  Reducers, optimistic intents and commands of the live Sonos store.
 //
 
+import Combine
 import XCTest
 @testable import SonosLive
 @testable import SonosSDK
@@ -494,4 +495,158 @@ final class SonosLiveStoreTests: XCTestCase {
         await waitUntil { if case .offline = store.phase { return true } else { return false } }
         XCTAssertNil(store.householdId)
     }
+
+    func testPollUnreachableUpdatesLiveSessionURLsAndTopologyCache() async throws {
+        let defaults = makeTemporaryDefaults()
+        let oldGroup = SonosSDK.Group(id: "RINCON_C:5", name: "Office", coordinatorId: "RINCON_C", playerIds: ["RINCON_C"])
+        let oldPlayer = Player(id: "RINCON_C", name: "Office", websocketUrl: "wss://10.0.0.3:1443/websocket/api")
+        SonosTopologyCache(householdId: "HH", groups: [oldGroup], players: [oldPlayer]).save(to: defaults)
+
+        let session = SpyLiveSession()
+        let backend = SpyTopologyBackend(session: session)
+        // Cold start fails initial getHouseholds -> falls back to stale SonosTopologyCache.
+        backend.failHouseholds = true
+
+        let store = SonosLiveStore(backend: backend, defaults: defaults, log: { _ in })
+        store.connect()
+        await waitUntil { store.phase == .ready }
+        XCTAssertEqual(session.startedPlayers.first?.websocketUrl, "wss://10.0.0.3:1443/websocket/api")
+        XCTAssertEqual(store.state.player("RINCON_C")?.isLive, false)
+
+        // Speaker moved to a new IP; getGroups now returns the new websocketUrl.
+        let newPlayer = Player(id: "RINCON_C", name: "Office", websocketUrl: "wss://10.0.0.33:1443/websocket/api")
+        backend.nextTopology = ([oldGroup], [newPlayer])
+
+        await store.pollUnreachable()
+
+        XCTAssertEqual(session.updatedTopologies.last?.players.first?.websocketUrl, "wss://10.0.0.33:1443/websocket/api")
+        XCTAssertEqual(SonosTopologyCache.load(from: defaults)?.players.first?.websocketUrl, "wss://10.0.0.33:1443/websocket/api")
+
+        session.emit(.connection(playerId: "RINCON_C", state: .connected))
+        await waitUntil { store.state.player("RINCON_C")?.isLive == true }
+        await store.disconnect()
+    }
+
+    func testResumeResetsDiscoveryAndRefreshesTopologyWhenSocketsAreDown() async throws {
+        let defaults = makeTemporaryDefaults()
+        let group = SonosSDK.Group(id: "RINCON_C:5", name: "Office", coordinatorId: "RINCON_C", playerIds: ["RINCON_C"])
+        let oldPlayer = Player(id: "RINCON_C", name: "Office", websocketUrl: "wss://10.0.0.3:1443/websocket/api")
+        let session = SpyLiveSession()
+        let backend = SpyTopologyBackend(session: session)
+        backend.nextTopology = ([group], [oldPlayer])
+
+        let store = SonosLiveStore(backend: backend, defaults: defaults, log: { _ in })
+        store.connect()
+        await waitUntil { store.phase == .ready }
+        await store.suspend()
+
+        let newPlayer = Player(id: "RINCON_C", name: "Office", websocketUrl: "wss://10.0.0.33:1443/websocket/api")
+        backend.nextTopology = ([group], [newPlayer])
+
+        await store.resume()
+
+        XCTAssertEqual(backend.resetDiscoveryCalls, 1)
+        XCTAssertEqual(session.resumeCalls, 1)
+        XCTAssertEqual(session.updatedTopologies.last?.players.first?.websocketUrl, "wss://10.0.0.33:1443/websocket/api")
+        XCTAssertEqual(SonosTopologyCache.load(from: defaults)?.players.first?.websocketUrl, "wss://10.0.0.33:1443/websocket/api")
+        await store.disconnect()
+    }
+}
+
+private final class SpyLiveSession: SonosLiveSession, @unchecked Sendable {
+    let events: AsyncStream<SonosLiveEvent>
+    private let continuation: AsyncStream<SonosLiveEvent>.Continuation
+    private let lock = NSLock()
+    private var _startedPlayers: [Player] = []
+    private var _updatedTopologies: [(groups: [SonosSDK.Group], players: [Player])] = []
+    private var _resumeCalls = 0
+
+    var startedPlayers: [Player] { lock.lock(); defer { lock.unlock() }; return _startedPlayers }
+    var updatedTopologies: [(groups: [SonosSDK.Group], players: [Player])] { lock.lock(); defer { lock.unlock() }; return _updatedTopologies }
+    var resumeCalls: Int { lock.lock(); defer { lock.unlock() }; return _resumeCalls }
+
+    init() {
+        (events, continuation) = AsyncStream.makeStream(of: SonosLiveEvent.self)
+    }
+
+    func recordStart(players: [Player]) {
+        lock.lock(); _startedPlayers = players; lock.unlock()
+    }
+
+    func emit(_ event: SonosLiveEvent) {
+        continuation.yield(event)
+    }
+
+    func suspend() async {}
+
+    func resume() async {
+        lock.lock(); _resumeCalls += 1; lock.unlock()
+    }
+
+    func updateTopology(groups: [SonosSDK.Group], players: [Player]) async {
+        lock.lock(); _updatedTopologies.append((groups, players)); lock.unlock()
+    }
+}
+
+private final class SpyTopologyBackend: SonosLiveBackend {
+    let session: SpyLiveSession
+    let inner: SonosManager
+    var failHouseholds = false
+    var nextTopology: ([SonosSDK.Group], [Player]) = ([], [])
+    var resetDiscoveryCalls = 0
+
+    init(session: SpyLiveSession) {
+        self.session = session
+        self.inner = SonosManager(
+            client: Client(keyName: "test", key: "key", secret: "secret", redirectURI: "test://r", callbackURL: "test://c"),
+            httpClient: FakeSonosHTTPClient(),
+            tokenManager: TokenManager(clientKey: "key", clientSecret: "secret", redirectURI: "test://r",
+                                       tokenStore: InMemoryTokenStore())
+        )
+    }
+
+    var isAuthenticated: Bool { true }
+    var authenticationPublisher: AnyPublisher<Bool, Never> { Just(true).eraseToAnyPublisher() }
+
+    func getHouseholds() async throws -> [Household] {
+        if failHouseholds { throw SonosError.networkError(URLError(.cannotConnectToHost)) }
+        return [Household(id: "HH", name: "Home")]
+    }
+
+    func getGroups(householdId: String, useCache: Bool) async throws -> ([SonosSDK.Group], [Player]) {
+        nextTopology
+    }
+
+    func resetDiscovery() {
+        resetDiscoveryCalls += 1
+    }
+
+    func startLiveSession(householdId: String, groups: [SonosSDK.Group], players: [Player], configuration: SonosLiveConfiguration) async -> any SonosLiveSession {
+        session.recordStart(players: players)
+        return session
+    }
+
+    func stopLiveSession(_ session: any SonosLiveSession) async {}
+
+    func getGroupPlaybackStatus(groupId: String, useCache: Bool) async throws -> PlaybackStatus { try await inner.getGroupPlaybackStatus(groupId: groupId, useCache: useCache) }
+    func getGroupPlaybackMetadata(groupId: String, useCache: Bool) async throws -> PlaybackMetadata { try await inner.getGroupPlaybackMetadata(groupId: groupId, useCache: useCache) }
+    func getGroupVolume(groupId: String, useCache: Bool) async throws -> GroupVolume { try await inner.getGroupVolume(groupId: groupId, useCache: useCache) }
+    func getPlayerVolume(playerId: String, useCache: Bool) async throws -> PlayerVolume { try await inner.getPlayerVolume(playerId: playerId, useCache: useCache) }
+    func getFavorites(householdId: String) async throws -> [Favorite] { try await inner.getFavorites(householdId: householdId) }
+    func getPlaylists(householdId: String) async throws -> [Playlist] { try await inner.getPlaylists(householdId: householdId) }
+    func play(groupId: String) async throws { try await inner.play(groupId: groupId) }
+    func pause(groupId: String) async throws { try await inner.pause(groupId: groupId) }
+    func skipToNextTrack(groupId: String) async throws { try await inner.skipToNextTrack(groupId: groupId) }
+    func skipToPreviousTrack(groupId: String) async throws { try await inner.skipToPreviousTrack(groupId: groupId) }
+    func seek(groupId: String, positionMillis: UInt) async throws { try await inner.seek(groupId: groupId, positionMillis: positionMillis) }
+    func setPlayModes(groupId: String, playModes: PlayModesBody) async throws { try await inner.setPlayModes(groupId: groupId, playModes: playModes) }
+    func loadFavorite(groupId: String, favoriteId: String, play: Bool, queueAction: SonosQueueAction) async throws { try await inner.loadFavorite(groupId: groupId, favoriteId: favoriteId, play: play, queueAction: queueAction) }
+    func loadPlaylist(groupId: String, playlistId: String, play: Bool, queueAction: SonosQueueAction) async throws { try await inner.loadPlaylist(groupId: groupId, playlistId: playlistId, play: play, queueAction: queueAction) }
+    func loadContent(groupId: String, content: SonosContent, play: Bool, queueAction: SonosQueueAction) async throws { try await inner.loadContent(groupId: groupId, content: content, play: play, queueAction: queueAction) }
+    func setGroupVolume(groupId: String, volume: Int) async throws { try await inner.setGroupVolume(groupId: groupId, volume: volume) }
+    func setGroupMuted(groupId: String, muted: Bool) async throws { try await inner.setGroupMuted(groupId: groupId, muted: muted) }
+    func setPlayerVolume(playerId: String, volume: Int) async throws { try await inner.setPlayerVolume(playerId: playerId, volume: volume) }
+    func setPlayerMuted(playerId: String, muted: Bool) async throws { try await inner.setPlayerMuted(playerId: playerId, muted: muted) }
+    func createGroup(householdId: String, playerIds: [String], musicContextGroupId: String?) async throws -> SonosSDK.Group { try await inner.createGroup(householdId: householdId, playerIds: playerIds, musicContextGroupId: musicContextGroupId) }
+    func modifyGroupMembers(groupId: String, playerIdsToAdd: [String], playerIdsToRemove: [String]) async throws -> SonosSDK.Group { try await inner.modifyGroupMembers(groupId: groupId, playerIdsToAdd: playerIdsToAdd, playerIdsToRemove: playerIdsToRemove) }
 }

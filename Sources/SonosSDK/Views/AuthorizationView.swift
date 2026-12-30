@@ -3,10 +3,14 @@
 //  SonosSDK
 //
 
+import AuthenticationServices
+import os
 import SwiftUI
-import BetterSafariView
 
 struct AuthorizationView: ViewModifier {
+    private static let logger = Logger(subsystem: "com.sonossdk", category: "AuthorizationView")
+
+    @Environment(\.webAuthenticationSession) private var webAuthenticationSession
     @Binding var isPresented: Bool
     var url: URL
     var callbackURLScheme: String
@@ -14,25 +18,30 @@ struct AuthorizationView: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-        .webAuthenticationSession(isPresented: $isPresented) {
-            WebAuthenticationSession(
-                url: url,
-                callbackURLScheme: callbackURLScheme
-            ) { callbackURL, error in
-                guard let callbackURL else {
-                    return
-                }
+            .task(id: isPresented) {
+                guard isPresented else { return }
+                defer { isPresented = false }
 
-                Task {
-                    do {
-                        try await sonosManager.handleAuthRedirect(url: callbackURL)
-                    } catch {
-                        print("[AuthorizationView] Authentication failed: \(error)")
-                    }
+                let expectedState = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?
+                    .first(where: { $0.name == "state" })?
+                    .value
+
+                do {
+                    let callbackURL = try await webAuthenticationSession.authenticate(
+                        using: url,
+                        callbackURLScheme: callbackURLScheme,
+                        preferredBrowserSession: .shared
+                    )
+                    try await sonosManager.handleAuthRedirect(url: callbackURL, expectedState: expectedState)
+                } catch is CancellationError {
+                    return
+                } catch let error as ASWebAuthenticationSessionError where error.code == .canceledLogin {
+                    return
+                } catch {
+                    Self.logger.error("Authentication failed: \(String(describing: error), privacy: .public)")
                 }
             }
-            .prefersEphemeralWebBrowserSession(false)
-        }
     }
 }
 

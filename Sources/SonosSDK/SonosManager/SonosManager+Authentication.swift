@@ -21,11 +21,18 @@ extension SonosManager {
         _ = try await tokenManager.exchangeCode(code)
     }
 
-    /// Handle the OAuth redirect URL and extract the authorization code
-    public func handleAuthRedirect(url: URL) async throws {
+    /// Create an OAuth authorization URL with a fresh random `state` token and remember it
+    /// for validation when `handleAuthRedirect(url:expectedState:)` is called.
+    public func makeAuthorizationRequest() async -> AuthorizationRequest? {
+        await tokenManager.makeAuthorizationRequest()
+    }
+
+    /// Handle the OAuth redirect URL, validate its `state` parameter, and exchange the code for tokens.
+    public func handleAuthRedirect(url: URL, expectedState: String? = nil) async throws {
         guard let authorization = Authorization(fromURL: url) else {
             throw SonosError.invalidResponse
         }
+        try await tokenManager.validateAuthorizationState(authorization.state, expectedState: expectedState)
         _ = try await tokenManager.exchangeCode(authorization.code)
     }
 

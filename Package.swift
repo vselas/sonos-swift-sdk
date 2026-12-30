@@ -20,15 +20,11 @@ let package = Package(
             name: "SonosDemo",
             targets: ["SonosDemo"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/stleamist/BetterSafariView.git", .upToNextMajor(from: "2.3.1")),
-    ],
+    dependencies: [],
     targets: [
         .target(
             name: "SonosSDK",
-            dependencies: [
-                "BetterSafariView",
-            ]),
+            dependencies: []),
         .target(
             name: "SonosLive",
             dependencies: ["SonosSDK"]),

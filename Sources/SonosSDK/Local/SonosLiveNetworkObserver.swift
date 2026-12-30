@@ -58,8 +58,17 @@ final class SonosLiveNetworkObserver: @unchecked Sendable {
 extension SonosManager {
 
     func startNetworkObservation(for client: SonosLiveClient) {
-        networkObserver.start {
-            Task { await client.networkChanged() }
+        let httpClient = self.httpClient
+        let localHTTP = (httpClient as? SonosRoutingHTTPClient)?.cloud as? SonosLocalHTTPClient
+        networkObserver.start { [weak client] in
+            Task {
+                guard let client else { return }
+                localHTTP?.resetDiscovery()
+                await client.networkChanged()
+                if let response: GroupsResponse = try? await httpClient.request(.getGroups(householdId: client.householdId)) {
+                    await client.updateTopology(groups: response.groups, players: response.players)
+                }
+            }
         }
     }
 

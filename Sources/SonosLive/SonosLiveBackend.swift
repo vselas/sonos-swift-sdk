@@ -20,6 +20,12 @@ public protocol SonosLiveSession: AnyObject, Sendable {
     func suspend() async
     /// Reconnects after `suspend()` and replays the current state.
     func resume() async
+    /// Applies a refreshed household topology (e.g. after players changed IP).
+    func updateTopology(groups: [Group], players: [Player]) async
+}
+
+public extension SonosLiveSession {
+    func updateTopology(groups: [Group], players: [Player]) async {}
 }
 
 extension SonosLiveClient: SonosLiveSession {}
@@ -80,6 +86,13 @@ public protocol SonosLiveBackend: AnyObject {
     ) async -> any SonosLiveSession
 
     func stopLiveSession(_ session: any SonosLiveSession) async
+
+    /// Discards cached local speaker announcements so the next lookup browses again.
+    func resetDiscovery()
+}
+
+public extension SonosLiveBackend {
+    func resetDiscovery() {}
 }
 
 extension SonosManager: SonosLiveBackend {

@@ -11,14 +11,36 @@ import XCTest
 @testable import SonosSDK
 
 final class FakeDiscovery: SonosPlayerDiscovering, @unchecked Sendable {
-    var found: [SonosDiscoveredPlayer]
+    private let lock = NSLock()
+    private var _found: [SonosDiscoveredPlayer]
+    private var _onReset: (() -> [SonosDiscoveredPlayer])?
+    private var _resetCount = 0
 
-    init(_ found: [SonosDiscoveredPlayer]) {
-        self.found = found
+    var found: [SonosDiscoveredPlayer] {
+        get { lock.lock(); defer { lock.unlock() }; return _found }
+        set { lock.lock(); _found = newValue; lock.unlock() }
+    }
+
+    var resetCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _resetCount
+    }
+
+    init(_ found: [SonosDiscoveredPlayer], onReset: (() -> [SonosDiscoveredPlayer])? = nil) {
+        self._found = found
+        self._onReset = onReset
     }
 
     func players(waitingUpTo timeout: Duration) async -> [SonosDiscoveredPlayer] {
         found
+    }
+
+    func reset() {
+        lock.lock()
+        _resetCount += 1
+        if let onReset = _onReset {
+            _found = onReset()
+        }
+        lock.unlock()
     }
 }
 
@@ -153,5 +175,48 @@ final class SonosLocalHTTPClientTests: XCTestCase {
         } catch SonosError.httpError(let status, _) {
             XCTAssertEqual(status, 504)
         }
+    }
+
+    func testNetworkErrorOnStaleIPResetsDiscoveryAndRetriesWithNewIP() async throws {
+        let movedKids = SonosDiscoveredPlayer(id: "RINCON_000000000001", name: "Kids", host: "10.0.0.11", householdTag: "Sonos_abc")
+        let discovery = FakeDiscovery([kids], onReset: { [movedKids] })
+        let http = SonosLocalHTTPClient(apiKey: "key-1", discovery: discovery, protocolClasses: [StubURLProtocol.self])
+        StubURLProtocol.reset([.init(error: URLError(.cannotConnectToHost)),
+                               .init(body: #"{"items":[],"version":"1"}"#)])
+
+        try await http.request(.getFavorites(householdId: household))
+
+        XCTAssertEqual(discovery.resetCount, 1)
+        XCTAssertEqual(StubURLProtocol.requests.compactMap { $0.request.url?.host }, ["10.0.0.1", "10.0.0.11"])
+    }
+
+    func testGetHouseholdsNetworkErrorResetsDiscoveryAndRetriesWithNewIP() async throws {
+        let movedKids = SonosDiscoveredPlayer(id: "RINCON_000000000001", name: "Kids", host: "10.0.0.11", householdTag: "Sonos_abc")
+        let discovery = FakeDiscovery([kids], onReset: { [movedKids] })
+        let http = SonosLocalHTTPClient(apiKey: "key-1", discovery: discovery, protocolClasses: [StubURLProtocol.self])
+        StubURLProtocol.reset([.init(error: URLError(.cannotConnectToHost)),
+                               .init(body: #"{"householdId":"Sonos_abc.def","playerId":"RINCON_000000000001"}"#)])
+
+        let response: HouseholdsResponse = try await http.request(.getHouseholds)
+
+        XCTAssertEqual(discovery.resetCount, 1)
+        XCTAssertEqual(response.households.map(\.id), ["Sonos_abc.def"])
+        XCTAssertEqual(StubURLProtocol.requests.compactMap { $0.request.url?.host }, ["10.0.0.1", "10.0.0.11"])
+    }
+
+    func testNetworkErrorWithUnchangedDiscoveryDoesNotLoop() async throws {
+        let discovery = FakeDiscovery([kids])
+        let http = SonosLocalHTTPClient(apiKey: "key-1", discovery: discovery, protocolClasses: [StubURLProtocol.self])
+        StubURLProtocol.reset([.init(error: URLError(.cannotConnectToHost))])
+
+        do {
+            try await http.request(.getFavorites(householdId: household))
+            XCTFail("expected network error")
+        } catch SonosError.networkError {
+            // expected
+        }
+
+        XCTAssertEqual(discovery.resetCount, 1)
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
     }
 }

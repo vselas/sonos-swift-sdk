@@ -19,14 +19,17 @@ final class FakeTransport: SonosLocalTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var inbox: [String] = []
     private var waiter: CheckedContinuation<String, Error>?
+    private var openWaiter: CheckedContinuation<Void, Error>?
     private var closed = false
     private var _sent: [String] = []
     private let responder: Responder
     private let failOpen: Bool
+    private let hangOpen: Bool
 
-    init(url: URL, failOpen: Bool = false, responder: @escaping Responder) {
+    init(url: URL, failOpen: Bool = false, hangOpen: Bool = false, responder: @escaping Responder) {
         self.url = url
         self.failOpen = failOpen
+        self.hangOpen = hangOpen
         self.responder = responder
     }
 
@@ -49,6 +52,18 @@ final class FakeTransport: SonosLocalTransport, @unchecked Sendable {
 
     func open() async throws {
         if failOpen { throw SonosLocalError.closed }
+        if hangOpen {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if closed {
+                    lock.unlock()
+                    continuation.resume(throwing: SonosLocalError.closed)
+                } else {
+                    openWaiter = continuation
+                    lock.unlock()
+                }
+            }
+        }
         if isClosed { throw SonosLocalError.closed }
     }
 
@@ -101,8 +116,11 @@ final class FakeTransport: SonosLocalTransport, @unchecked Sendable {
         closed = true
         let waiter = self.waiter
         self.waiter = nil
+        let openWaiter = self.openWaiter
+        self.openWaiter = nil
         lock.unlock()
         waiter?.resume(throwing: SonosLocalError.closed)
+        openWaiter?.resume(throwing: SonosLocalError.closed)
     }
 }
 
@@ -113,14 +131,18 @@ final class FakeTransportFactory: SonosLocalTransportFactory, @unchecked Sendabl
     private var _trustedPlayers: [String: String] = [:]
     private let responder: FakeTransport.Responder
     private let failingHosts: Set<String>
+    private let hangingHosts: Set<String>
 
-    init(failingHosts: Set<String> = [], responder: @escaping FakeTransport.Responder = FakePlayer.respond) {
+    init(failingHosts: Set<String> = [], hangingHosts: Set<String> = [], responder: @escaping FakeTransport.Responder = FakePlayer.respond) {
         self.responder = responder
         self.failingHosts = failingHosts
+        self.hangingHosts = hangingHosts
     }
 
     func makeTransport(url: URL, apiKey: String) -> any SonosLocalTransport {
-        let transport = FakeTransport(url: url, failOpen: failingHosts.contains(url.host ?? ""), responder: responder)
+        let host = url.host ?? ""
+        let transport = FakeTransport(url: url, failOpen: failingHosts.contains(host),
+                                      hangOpen: hangingHosts.contains(host), responder: responder)
         lock.lock()
         _transports.append(transport)
         lock.unlock()

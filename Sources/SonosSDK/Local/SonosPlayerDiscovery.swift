@@ -53,6 +53,13 @@ public struct SonosDiscoveredPlayer: Sendable, Hashable {
 public protocol SonosPlayerDiscovering: AnyObject, Sendable {
     /// The players announcing themselves now. Waits up to `timeout` for the first one.
     func players(waitingUpTo timeout: Duration) async -> [SonosDiscoveredPlayer]
+    /// Discards cached announcements and restarts browsing so stale addresses
+    /// from a previous network or DHCP lease aren't handed out again.
+    func reset()
+}
+
+public extension SonosPlayerDiscovering {
+    func reset() {}
 }
 
 #if canImport(Network)
@@ -83,6 +90,15 @@ public final class SonosBonjourDiscovery: SonosPlayerDiscovering, @unchecked Sen
         return current
     }
 
+    public func reset() {
+        lock.lock()
+        let oldBrowser = browser
+        browser = nil
+        found.removeAll()
+        lock.unlock()
+        oldBrowser?.cancel()
+    }
+
     private var current: [SonosDiscoveredPlayer] {
         lock.lock()
         defer { lock.unlock() }
@@ -94,8 +110,9 @@ public final class SonosBonjourDiscovery: SonosPlayerDiscovering, @unchecked Sen
         defer { lock.unlock() }
         guard browser == nil else { return }
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_sonos._tcp", domain: "local."), using: .tcp)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            self?.update(results)
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
+            guard let self, let browser else { return }
+            self.update(results, from: browser)
         }
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             guard let self, let browser else { return }
@@ -113,19 +130,24 @@ public final class SonosBonjourDiscovery: SonosPlayerDiscovering, @unchecked Sen
 
     private func discard(_ browser: NWBrowser) {
         lock.lock()
-        if self.browser === browser { self.browser = nil }
+        if self.browser === browser {
+            self.browser = nil
+            found.removeAll()
+        }
         lock.unlock()
         browser.cancel()
     }
 
-    private func update(_ results: Set<NWBrowser.Result>) {
+    private func update(_ results: Set<NWBrowser.Result>, from browser: NWBrowser) {
         let players = results.compactMap { result -> SonosDiscoveredPlayer? in
             guard case .service(let name, _, _, _) = result.endpoint,
                   case .bonjour(let record) = result.metadata else { return nil }
             return SonosDiscoveredPlayer(instanceName: name, txt: record.dictionary)
         }
         lock.lock()
-        found = Dictionary(players.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        if self.browser === browser {
+            found = Dictionary(players.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
         lock.unlock()
     }
 }

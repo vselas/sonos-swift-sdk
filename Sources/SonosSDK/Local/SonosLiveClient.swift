@@ -145,6 +145,13 @@ public actor SonosLiveClient {
         }
     }
 
+    /// Applies a refreshed household topology (e.g. after players changed IP).
+    /// Existing connections whose `websocketUrl` changed reconnect to the new URL.
+    public func updateTopology(groups: [Group], players: [Player]) async {
+        guard isRunning else { return }
+        await applyTopology(groups: groups, players: players)
+    }
+
     // MARK: - Queries
 
     public func connectionStates() -> [String: SonosLiveConnectionState] {

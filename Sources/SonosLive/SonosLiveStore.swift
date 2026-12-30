@@ -166,9 +166,14 @@ public final class SonosLiveStore {
         await client?.suspend()
     }
 
-    /// Wake or back in the foreground: reconnect at once.
+    /// Wake or back in the foreground: reconnect at once and refresh speaker addresses.
     public func resume() async {
+        backend.resetDiscovery()
         await client?.resume()
+        guard let householdId else { return }
+        if let topology = try? await backend.getGroups(householdId: householdId, useCache: false) {
+            await applyRefreshedTopology(householdId: householdId, groups: topology.0, players: topology.1)
+        }
     }
 
     private func performConnect() async {
@@ -259,6 +264,12 @@ public final class SonosLiveStore {
         cache.save(to: defaults)
     }
 
+    private func applyRefreshedTopology(householdId: String, groups: [Group], players: [Player]) async {
+        state.apply(.topology(groups: groups, players: players), at: now())
+        persistTopology(householdId: householdId, groups: groups, players: players)
+        await client?.updateTopology(groups: groups, players: players)
+    }
+
     // MARK: - Fallback polling
 
     /// A Sonos view reports its visibility; cloud fallback only runs while visible.
@@ -296,8 +307,8 @@ public final class SonosLiveStore {
         let stalePlayers = state.players.values.filter { !$0.isLive && inFocus($0) }
         guard !staleGroups().isEmpty || !stalePlayers.isEmpty else { return }
 
-        if !staleGroups().isEmpty, let topology = try? await backend.getGroups(householdId: householdId, useCache: false) {
-            state.apply(.topology(groups: topology.0, players: topology.1), at: now())
+        if let topology = try? await backend.getGroups(householdId: householdId, useCache: false) {
+            await applyRefreshedTopology(householdId: householdId, groups: topology.0, players: topology.1)
         }
         for group in staleGroups() {
             let groupId = group.groupId
@@ -466,7 +477,7 @@ public final class SonosLiveStore {
     func refreshTopologyIfNotLive() async {
         guard let householdId, state.liveCount.live == 0 else { return }
         if let topology = try? await backend.getGroups(householdId: householdId, useCache: false) {
-            state.apply(.topology(groups: topology.0, players: topology.1), at: now())
+            await applyRefreshedTopology(householdId: householdId, groups: topology.0, players: topology.1)
         }
     }
 

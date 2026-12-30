@@ -150,12 +150,10 @@ actor SonosLocalConnection {
         guard newURL != url else { return }
         url = newURL
         guard runTask != nil else { return }
-        if state.isConnected {
-            // The run loop notices the closed socket and reconnects to the new URL.
-            transport?.close()
-        } else {
-            reconnectNow()
-        }
+        // Abort any live, connecting, or backing-off loop on the old address and connect to the new one at once.
+        halt(as: .disconnected(retryIn: nil))
+        failedAttempts = 0
+        start()
     }
 
     /// Verifies a connection that looks healthy (e.g. after a network change).

@@ -123,7 +123,11 @@ extension DemoSonosBackend {
                 "description": content.serviceName,
                 "imageUrl": content.tracks.first?.imageUrl ?? "",
                 "service": ["id": content.serviceId, "name": content.serviceName],
-                "resource": ["type": content.tracks.first?.durationMillis == 0 ? FavoriteResource.stream : "PLAYLIST"],
+                "resource": [
+                    "type": content.tracks.first?.durationMillis == 0 ? FavoriteResource.stream : "PLAYLIST",
+                    // What the playback metadata reports for the container.
+                    "id": ["serviceId": content.serviceId, "objectId": content.objectId, "accountId": content.accountId],
+                ],
             ]
             guard let favorite = try? decode(Favorite.self, json) else { return nil }
             return (favorite, content)

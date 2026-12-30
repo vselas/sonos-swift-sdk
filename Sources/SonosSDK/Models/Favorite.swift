@@ -30,6 +30,30 @@ public struct FavoriteResource: Codable, Sendable {
     public static let stream = "STREAM"
 
     public let type: String?
+    /// Which content it is: the ID the players report for the container while
+    /// they play it. Each part can be missing.
+    public let id: IdMetadata?
+
+    private enum CodingKeys: String, CodingKey {
+        case type, id
+    }
+
+    private enum IdKeys: String, CodingKey {
+        case serviceId, objectId, accountId
+    }
+
+    /// Takes what it can read: an odd answer here must not keep the favorite,
+    /// and with it the whole list, from loading.
+    public init(from decoder: Decoder) throws {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        type = try? container?.decode(String.self, forKey: .type)
+        let parts = try? container?.nestedContainer(keyedBy: IdKeys.self, forKey: .id)
+        id = parts.map { parts in
+            IdMetadata(serviceId: try? parts.decode(String.self, forKey: .serviceId),
+                       objectId: try? parts.decode(String.self, forKey: .objectId),
+                       accountId: try? parts.decode(String.self, forKey: .accountId))
+        }
+    }
 }
 
 /// Favorites response wrapper

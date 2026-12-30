@@ -7,6 +7,7 @@
 
 import Foundation
 import os
+import Security
 
 /// Thread-safe actor managing Sonos OAuth tokens with automatic refresh
 public actor TokenManager {
@@ -68,6 +69,8 @@ public actor TokenManager {
 
     private var currentToken: StoredToken?
     private var refreshTask: Task<String, Error>?
+    private var sessionGeneration: UInt64 = 0
+    private var pendingAuthorizationState: String?
 
     /// Called when authentication state changes
     public var onAuthenticationChanged: (@Sendable (Bool) -> Void)?
@@ -116,7 +119,12 @@ public actor TokenManager {
     public func validToken() async throws -> String {
         // If we have an in-flight refresh, await it
         if let refreshTask {
-            return try await refreshTask.value
+            let generation = sessionGeneration
+            let token = try await refreshTask.value
+            guard sessionGeneration == generation, currentToken != nil else {
+                throw SonosError.notAuthenticated
+            }
+            return token
         }
 
         guard let token = currentToken else {
@@ -151,7 +159,11 @@ public actor TokenManager {
 
     /// Exchange an authorization code for tokens
     public func exchangeCode(_ authCode: String) async throws -> TokenResponse {
+        let generation = sessionGeneration
         let tokenResponse = try await exchange.exchange(code: authCode, redirectURI: redirectURI)
+        guard sessionGeneration == generation else {
+            throw SonosError.notAuthenticated
+        }
         storeToken(from: tokenResponse)
         return tokenResponse
     }
@@ -166,8 +178,11 @@ public actor TokenManager {
 
     /// Clear all stored tokens (logout)
     public func clearTokens() {
+        sessionGeneration &+= 1
         currentToken = nil
+        refreshTask?.cancel()
         refreshTask = nil
+        pendingAuthorizationState = nil
         do {
             try tokenStore.deleteTokenData()
         } catch {
@@ -192,8 +207,25 @@ public actor TokenManager {
         onAuthenticationChanged?(true)
     }
 
-    /// Get the authorization URL for OAuth flow
-    public func authorizationURL(state: String = "sonos_auth") -> URL? {
+    /// Create an OAuth authorization URL with a fresh random `state` token and store it
+    /// as the pending state for single-use callback validation.
+    public func makeAuthorizationRequest() -> AuthorizationRequest? {
+        let state = Self.generateState()
+        guard let url = authorizationURL(state: state) else { return nil }
+        return AuthorizationRequest(url: url, state: state)
+    }
+
+    /// Get the authorization URL for OAuth flow. Generates a random `state` token when none is supplied
+    /// and records it for single-use validation in `validateAuthorizationState(_:expectedState:)`.
+    public func authorizationURL(state: String? = nil) -> URL? {
+        let resolvedState: String
+        if let state, !state.isEmpty {
+            resolvedState = state
+        } else {
+            resolvedState = Self.generateState()
+        }
+        pendingAuthorizationState = resolvedState
+
         var components = URLComponents()
         components.scheme = "https"
         components.host = SonosHost.authorization
@@ -201,11 +233,51 @@ public actor TokenManager {
         components.queryItems = [
             URLQueryItem(name: "client_id", value: clientKey),
             URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "state", value: resolvedState),
             URLQueryItem(name: "scope", value: "playback-control-all"),
             URLQueryItem(name: "redirect_uri", value: redirectURI)
         ]
         return components.url
+    }
+
+    /// Validate the `state` returned by the OAuth callback.
+    /// - When `expectedState` is provided, `receivedState` must match it exactly.
+    /// - Otherwise, if a pending state was recorded by `makeAuthorizationRequest()` or `authorizationURL()`,
+    ///   it is consumed (single-use) and must match `receivedState`.
+    public func validateAuthorizationState(_ receivedState: String, expectedState: String? = nil) throws {
+        guard !receivedState.isEmpty else {
+            throw SonosError.invalidAuthorizationState
+        }
+
+        if let expectedState {
+            guard !expectedState.isEmpty, receivedState == expectedState else {
+                throw SonosError.invalidAuthorizationState
+            }
+            if pendingAuthorizationState == expectedState {
+                pendingAuthorizationState = nil
+            }
+            return
+        }
+
+        if let pending = pendingAuthorizationState {
+            pendingAuthorizationState = nil
+            guard receivedState == pending else {
+                throw SonosError.invalidAuthorizationState
+            }
+        }
+    }
+
+    private static func generateState() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else {
+            return UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        }
+        return Data(bytes)
+            .base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
     }
 
     // MARK: - Private Methods
@@ -213,19 +285,34 @@ public actor TokenManager {
     private func refreshAndReturn(_ refreshToken: String) async throws -> String {
         // Coalesce concurrent refresh requests
         if let refreshTask {
-            return try await refreshTask.value
+            let generation = sessionGeneration
+            let token = try await refreshTask.value
+            guard sessionGeneration == generation, currentToken != nil else {
+                throw SonosError.notAuthenticated
+            }
+            return token
         }
 
+        let generation = sessionGeneration
         let task = Task<String, Error> {
-            defer { self.refreshTask = nil }
+            defer {
+                if self.sessionGeneration == generation {
+                    self.refreshTask = nil
+                }
+            }
 
             do {
                 let response = try await exchange.refresh(refreshToken: refreshToken)
+                guard self.sessionGeneration == generation else {
+                    throw SonosError.notAuthenticated
+                }
                 storeToken(from: response)
                 return response.accessToken
             } catch where Self.isRejection(error) {
                 // Sonos no longer accepts the refresh token: signed out.
-                clearTokens()
+                if self.sessionGeneration == generation {
+                    clearTokens()
+                }
                 throw SonosError.notAuthenticated
             }
             // Anything else (offline, server trouble) keeps the token for the next try.

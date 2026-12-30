@@ -147,6 +147,190 @@ final class TokenManagerTests: XCTestCase {
         XCTAssertFalse(hasToken)
     }
 
+    // MARK: - OAuth state validation
+
+    func testMakeAuthorizationRequestGeneratesUniqueRandomStates() async throws {
+        let manager = makeManager(store: InMemoryTokenStore())
+
+        let firstOpt = await manager.makeAuthorizationRequest()
+        let secondOpt = await manager.makeAuthorizationRequest()
+        let first = try XCTUnwrap(firstOpt)
+        let second = try XCTUnwrap(secondOpt)
+
+        XCTAssertFalse(first.state.isEmpty)
+        XCTAssertNotEqual(first.state, second.state)
+        let queryState = URLComponents(url: second.url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "state" })?
+            .value
+        XCTAssertEqual(queryState, second.state)
+    }
+
+    func testAuthorizationParsingRejectsMalformedDuplicateAndErrorCallbacks() throws {
+        XCTAssertNotNil(Authorization(fromURL: try XCTUnwrap(URL(string: "app://cb?code=abc&state=xyz"))))
+        XCTAssertNil(Authorization(fromURL: try XCTUnwrap(URL(string: "app://cb?code=abc"))))
+        XCTAssertNil(Authorization(fromURL: try XCTUnwrap(URL(string: "app://cb?state=xyz"))))
+        XCTAssertNil(Authorization(fromURL: try XCTUnwrap(URL(string: "app://cb?code=abc&state="))))
+        XCTAssertNil(Authorization(fromURL: try XCTUnwrap(URL(string: "app://cb?code=abc&state=a&state=b"))))
+        XCTAssertNil(Authorization(fromURL: try XCTUnwrap(URL(string: "app://cb?code=abc&state=xyz&error=access_denied"))))
+    }
+
+    func testValidateAuthorizationStateChecksPendingAndExpectedState() async throws {
+        let manager = makeManager(store: InMemoryTokenStore())
+        let requestOpt = await manager.makeAuthorizationRequest()
+        let request = try XCTUnwrap(requestOpt)
+
+        // Mismatched state is rejected and consumes the pending state
+        do {
+            try await manager.validateAuthorizationState("wrong-state")
+            XCTFail("expected invalidAuthorizationState")
+        } catch {
+            guard case SonosError.invalidAuthorizationState = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+        }
+
+        // Explicit expectedState rejects mismatches and accepts exact matches
+        do {
+            try await manager.validateAuthorizationState("other", expectedState: request.state)
+            XCTFail("expected invalidAuthorizationState")
+        } catch {
+            guard case SonosError.invalidAuthorizationState = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+        }
+
+        try await manager.validateAuthorizationState(request.state, expectedState: request.state)
+    }
+
+    func testHandleAuthRedirectRejectsMismatchedStateWithoutExchangingCode() async throws {
+        let exchange = ControllableTokenExchange()
+        let tokenManager = TokenManager(
+            clientKey: "k",
+            clientSecret: nil,
+            redirectURI: "r://",
+            exchange: exchange,
+            tokenStore: InMemoryTokenStore(),
+            legacyDefaults: defaults
+        )
+        let manager = SonosManager(
+            client: Client(keyName: "n", key: "k", secret: "", redirectURI: "r://", callbackURL: ""),
+            httpClient: SonosHTTPClient(tokenManager: tokenManager),
+            tokenManager: tokenManager
+        )
+        let requestOpt = await manager.makeAuthorizationRequest()
+        let request = try XCTUnwrap(requestOpt)
+        let badCallback = try XCTUnwrap(URL(string: "r://callback?code=code123&state=forged"))
+
+        do {
+            try await manager.handleAuthRedirect(url: badCallback, expectedState: request.state)
+            XCTFail("expected invalidAuthorizationState")
+        } catch {
+            guard case SonosError.invalidAuthorizationState = error else {
+                return XCTFail("unexpected error \(error)")
+            }
+        }
+
+        let exchangeCalls = await exchange.exchangeCallCount
+        XCTAssertEqual(exchangeCalls, 0)
+    }
+
+    // MARK: - Logout generation guard
+
+    func testLogoutDuringInFlightRefreshDoesNotReviveSession() async throws {
+        let store = InMemoryTokenStore()
+        let exchange = ControllableTokenExchange()
+        let manager = TokenManager(
+            clientKey: "k",
+            clientSecret: nil,
+            redirectURI: "r://",
+            exchange: exchange,
+            tokenStore: store,
+            legacyDefaults: defaults
+        )
+
+        // Seed an already-expired token so validToken() triggers a refresh
+        await manager.storeToken(from: TokenManager.TokenResponse(
+            accessToken: "expired",
+            refreshToken: "R1",
+            tokenType: "Bearer",
+            expiresIn: -10,
+            scope: "playback-control-all"
+        ))
+
+        let authChanges = AuthChangeRecorder()
+        await manager.setOnAuthenticationChanged { isAuth in
+            Task { await authChanges.record(isAuth) }
+        }
+
+        let refreshTask1 = Task { try await manager.validToken() }
+        let refreshTask2 = Task { try await manager.validToken() }
+
+        // Wait until the single-flight refresh is actually in flight
+        await exchange.waitForRefreshStart()
+
+        // User signs out while refresh is in flight
+        await manager.clearTokens()
+
+        // Now the server responds to the stale refresh
+        await exchange.completeRefresh(with: .success(response(access: "revived", refresh: "R2")))
+
+        for task in [refreshTask1, refreshTask2] {
+            do {
+                _ = try await task.value
+                XCTFail("expected notAuthenticated after logout")
+            } catch {
+                guard case SonosError.notAuthenticated = error else {
+                    return XCTFail("unexpected error \(error)")
+                }
+            }
+        }
+
+        let hasToken = await manager.hasToken
+        XCTAssertFalse(hasToken)
+        XCTAssertNil(store.loadTokenData())
+        let refreshCalls = await exchange.refreshCallCount
+        XCTAssertEqual(refreshCalls, 1)
+        // Give any auth-change notifications a turn to settle
+        await Task.yield()
+        let recorded = await authChanges.values
+        XCTAssertFalse(recorded.contains(true))
+    }
+
+    func testRejectedStaleRefreshDoesNotClearNewerSession() async throws {
+        let store = InMemoryTokenStore()
+        let exchange = ControllableTokenExchange()
+        let manager = TokenManager(
+            clientKey: "k",
+            clientSecret: nil,
+            redirectURI: "r://",
+            exchange: exchange,
+            tokenStore: store,
+            legacyDefaults: defaults
+        )
+
+        await manager.storeToken(from: TokenManager.TokenResponse(
+            accessToken: "old-expired",
+            refreshToken: "R-old",
+            tokenType: "Bearer",
+            expiresIn: -10,
+            scope: "playback-control-all"
+        ))
+
+        let staleRefresh = Task { try await manager.validToken() }
+        await exchange.waitForRefreshStart()
+
+        // User logs out and signs back in with a fresh session before the old refresh fails with 401
+        await manager.clearTokens()
+        await manager.storeToken(from: response(access: "fresh-session", refresh: "R-new"))
+
+        await exchange.completeRefresh(with: .failure(SonosError.httpError(statusCode: 401, body: nil)))
+        _ = try? await staleRefresh.value
+
+        let current = try await manager.validToken()
+        XCTAssertEqual(current, "fresh-session")
+    }
+
     // MARK: - Helpers
 
     private func makeManager(store: TokenStoring) -> TokenManager {
@@ -207,4 +391,53 @@ final class KeychainTokenStoreTests: XCTestCase {
         XCTAssertNil(try store.loadTokenData())
         XCTAssertNoThrow(try store.deleteTokenData())
     }
+}
+
+private actor ControllableTokenExchange: SonosTokenExchanging {
+    private(set) var exchangeCallCount = 0
+    private(set) var refreshCallCount = 0
+    private var refreshStarted = false
+    private var refreshStartWaiters: [CheckedContinuation<Void, Never>] = []
+    private var refreshContinuation: CheckedContinuation<TokenManager.TokenResponse, Error>?
+
+    func exchange(code: String, redirectURI: String) async throws -> TokenManager.TokenResponse {
+        exchangeCallCount += 1
+        return TokenManager.TokenResponse(
+            accessToken: "exchanged-\(code)",
+            refreshToken: "refresh-\(code)",
+            tokenType: "Bearer",
+            expiresIn: 3600,
+            scope: "playback-control-all"
+        )
+    }
+
+    func refresh(refreshToken: String) async throws -> TokenManager.TokenResponse {
+        refreshCallCount += 1
+        refreshStarted = true
+        for waiter in refreshStartWaiters {
+            waiter.resume()
+        }
+        refreshStartWaiters.removeAll()
+
+        return try await withCheckedThrowingContinuation { continuation in
+            refreshContinuation = continuation
+        }
+    }
+
+    func waitForRefreshStart() async {
+        if refreshStarted { return }
+        await withCheckedContinuation { continuation in
+            refreshStartWaiters.append(continuation)
+        }
+    }
+
+    func completeRefresh(with result: Result<TokenManager.TokenResponse, Error>) {
+        refreshContinuation?.resume(with: result)
+        refreshContinuation = nil
+    }
+}
+
+private actor AuthChangeRecorder {
+    private(set) var values: [Bool] = []
+    func record(_ value: Bool) { values.append(value) }
 }

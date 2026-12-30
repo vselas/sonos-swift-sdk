@@ -13,6 +13,9 @@ public enum SonosError: LocalizedError, Sendable {
     /// No valid authentication token available
     case notAuthenticated
 
+    /// OAuth callback state was missing, mismatched, or already consumed
+    case invalidAuthorizationState
+
     /// Server returned an unexpected or empty response
     case invalidResponse
 
@@ -38,6 +41,8 @@ public enum SonosError: LocalizedError, Sendable {
         switch self {
         case .notAuthenticated:
             return "Not authenticated. Please log in to your Sonos account."
+        case .invalidAuthorizationState:
+            return "OAuth authorization state did not match the pending sign-in request."
         case .invalidResponse:
             return "Received an invalid or empty response from the Sonos API."
         case .httpError(let statusCode, let body):

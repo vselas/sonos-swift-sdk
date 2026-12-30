@@ -203,10 +203,6 @@ targets: [
 ]
 ```
 
-###### Note: Sonos Swift SDK requires the following Swift Package dependency:
-
-[BetterSafariView](https://github.com/stleamist/BetterSafariView)
-
 ## Requirements
 
 | Sonos Swift SDK Version | Sonos Swift Networking Version | Minimum iOS Target  | Minimum macOS Target  | Minimum watchOS Target  | Minimum tvOS Target  |                                   Notes |
